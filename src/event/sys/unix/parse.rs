@@ -687,25 +687,62 @@ pub(crate) fn parse_csi_rxvt_mouse(buffer: &[u8]) -> io::Result<Option<InternalE
     }))))
 }
 
+/// One X10 mouse payload field starting at `buffer[idx]`.
+///
+/// The classic protocol emits each field (CB, Cx, Cy) as one raw byte
+/// (`value + 32`), but some transports re-encode bytes >= 0x80 as a two-byte
+/// UTF-8 sequence: terminals honoring the UTF-8 extended mouse mode
+/// (DECSET 1005), and relays that convert the byte stream char-wise to UTF-8
+/// (e.g. ConPTY forwarding to a WSL/SSH client). Values 0x80..=0xFF encode as
+/// a `0xC2`/`0xC3` lead plus one continuation byte, so only those leads are
+/// treated as UTF-8; a lead without a valid continuation falls back to a raw
+/// byte. Returns `(value, bytes_consumed)`, or `None` when the buffer ends
+/// mid-field (caller should wait for more bytes).
+fn parse_normal_mouse_field(buffer: &[u8], idx: usize) -> Option<(u8, usize)> {
+    let byte = *buffer.get(idx)?;
+    if matches!(byte, 0xC2 | 0xC3) {
+        match buffer.get(idx + 1) {
+            None => return None,
+            Some(&continuation @ 0x80..=0xBF) => {
+                return Some((((byte & 0x03) << 6) | (continuation & 0x3F), 2));
+            }
+            Some(_) => {}
+        }
+    }
+    Some((byte, 1))
+}
+
 pub(crate) fn parse_csi_normal_mouse(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
-    // Normal mouse encoding: ESC [ M CB Cx Cy (6 characters only).
+    // Normal mouse encoding: ESC [ M CB Cx Cy — 6 bytes in the classic
+    // protocol, up to 9 when payload bytes >= 0x80 arrive UTF-8-encoded
+    // (see `parse_normal_mouse_field`).
 
     assert!(buffer.starts_with(&[b'\x1B', b'[', b'M'])); // ESC [ M
 
-    if buffer.len() < 6 {
-        return Ok(None);
+    let mut idx = 3;
+    let mut fields = [0u8; 3];
+    for field in &mut fields {
+        match parse_normal_mouse_field(buffer, idx) {
+            None => return Ok(None),
+            Some((value, consumed)) => {
+                *field = value;
+                idx += consumed;
+            }
+        }
     }
 
-    let cb = buffer[3]
+    let cb = fields[0]
         .checked_sub(32)
         .ok_or_else(could_not_parse_event_error)?;
     let (kind, modifiers) = parse_cb(cb)?;
 
     // See http://www.xfree86.org/current/ctlseqs.html#Mouse%20Tracking
     // The upper left character position on the terminal is denoted as 1,1.
-    // Subtract 1 to keep it synced with cursor
-    let cx = u16::from(buffer[4].saturating_sub(32)) - 1;
-    let cy = u16::from(buffer[5].saturating_sub(32)) - 1;
+    // Subtract 1 to keep it synced with cursor. Folded with the +32 protocol
+    // offset into a single saturating op so coordinate byte 32 (a 0 coordinate,
+    // outside the 1-based protocol range) clamps to 0 instead of underflowing.
+    let cx = u16::from(fields[1].saturating_sub(33));
+    let cy = u16::from(fields[2].saturating_sub(33));
 
     Ok(Some(InternalEvent::Event(Event::Mouse(MouseEvent {
         kind,
@@ -1100,6 +1137,89 @@ mod tests {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: 63,
                 row: 79,
+                modifiers: KeyModifiers::CONTROL,
+            })))
+        );
+    }
+
+    #[test]
+    fn test_parse_csi_normal_mouse_utf8_column() {
+        // Column byte 0x84 (column 100, 1-based) UTF-8-encoded as C2 84 — the
+        // shape produced by ConPTY/WSL relays and DECSET-1005 terminals for
+        // coordinates >= 96. CB 0x43 = any-motion tracking, no button.
+        assert_eq!(
+            parse_csi_normal_mouse(b"\x1B[MC\xC2\x84\x50").unwrap(),
+            Some(InternalEvent::Event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 99,
+                row: 47,
+                modifiers: KeyModifiers::empty(),
+            })))
+        );
+    }
+
+    #[test]
+    fn test_parse_csi_normal_mouse_utf8_both_coordinates() {
+        assert_eq!(
+            parse_csi_normal_mouse(b"\x1B[MC\xC2\x84\xC3\xBF").unwrap(),
+            Some(InternalEvent::Event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 99,
+                row: 222,
+                modifiers: KeyModifiers::empty(),
+            })))
+        );
+    }
+
+    #[test]
+    fn test_parse_csi_normal_mouse_utf8_button() {
+        // CB itself can arrive UTF-8-encoded when its byte is >= 0x80
+        // (wheel + motion flag combinations, extended buttons). CB byte 0x80
+        // (code 96: wheel bit + motion bit) encoded as C2 80.
+        assert_eq!(
+            parse_csi_normal_mouse(b"\x1B[M\xC2\x80\x21\x21").unwrap(),
+            Some(InternalEvent::Event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::empty(),
+            })))
+        );
+    }
+
+    #[test]
+    fn test_parse_csi_normal_mouse_incomplete_utf8_waits() {
+        // Buffer ends on a UTF-8 lead byte: not an error, wait for the
+        // continuation byte.
+        assert_eq!(parse_csi_normal_mouse(b"\x1B[MC\xC2").unwrap(), None);
+        assert_eq!(parse_csi_normal_mouse(b"\x1B[MC\xC2\x84").unwrap(), None);
+    }
+
+    #[test]
+    fn test_parse_csi_normal_mouse_invalid_continuation_is_raw() {
+        // A 0xC2 lead followed by a non-continuation byte is a raw Latin-1
+        // coordinate byte (column 194 = 0xC2), not a UTF-8 sequence.
+        assert_eq!(
+            parse_csi_normal_mouse(b"\x1B[MC\xC2\x50\x50").unwrap(),
+            Some(InternalEvent::Event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 161,
+                row: 47,
+                modifiers: KeyModifiers::empty(),
+            })))
+        );
+    }
+
+    #[test]
+    fn test_parse_csi_normal_mouse_coordinate_byte_32_clamps() {
+        // Coordinate byte 32 is outside the 1-based protocol range; clamp to 0
+        // instead of underflowing.
+        assert_eq!(
+            parse_csi_normal_mouse(b"\x1B[M0\x20\x20").unwrap(),
+            Some(InternalEvent::Event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 0,
                 modifiers: KeyModifiers::CONTROL,
             })))
         );
